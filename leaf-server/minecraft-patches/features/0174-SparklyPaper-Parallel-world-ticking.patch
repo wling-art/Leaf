@@ -426,6 +426,26 @@ index 60c3c07855a89fb90eef90ce2228825d3bcf2a26..6c780b929d39e3a8978913e0eb79aa89
              if (!progress.isEmpty() || !added.isEmpty() || !removed.isEmpty()) {
                  List<ClientboundUpdateAdvancementsPacket.PositionedAdvancement> convertedAdded = added.stream()
                      .map(ClientboundUpdateAdvancementsPacket.PositionedAdvancement::fromNode)
+diff --git a/net/minecraft/server/commands/RandomCommand.java b/net/minecraft/server/commands/RandomCommand.java
+index 8ffe9b9308ba10e7f20962c58aa7bc0c3e2fa54a..8e257b626b38d1c5ddfb0dc918628eb9d4620ad8 100644
+--- a/net/minecraft/server/commands/RandomCommand.java
++++ b/net/minecraft/server/commands/RandomCommand.java
+@@ -193,8 +193,13 @@ public class RandomCommand {
+         final CommandSourceStack source, final int salt, final boolean includeWorldSeed, final boolean includeSequenceId
+     ) {
+         RandomSequences randomSequences = source.getServer().getRandomSequences();
+-        randomSequences.setSeedDefaults(salt, includeWorldSeed, includeSequenceId);
+-        int count = randomSequences.clear();
++        // Leaf start - SparklyPaper - parallel world ticking
++        int count;
++        synchronized (randomSequences) {
++            randomSequences.setSeedDefaults(salt, includeWorldSeed, includeSequenceId);
++            count = randomSequences.clear();
++        }
++        // Leaf end - SparklyPaper - parallel world ticking
+         source.sendSuccess(() -> Component.translatable("commands.random.reset.all.success", count), false);
+         return count;
+     }
 diff --git a/net/minecraft/server/dedicated/DedicatedServer.java b/net/minecraft/server/dedicated/DedicatedServer.java
 index 1465e07aab8a6b0c7fc0f4e244d524be78ed8274..1205516c00335b5eacabad1b0ef022f9365fc439 100644
 --- a/net/minecraft/server/dedicated/DedicatedServer.java
@@ -884,6 +904,258 @@ index b9748a392c9f76e61a1b673085b4dd74c007c70d..6774051521794990278d5ef5cf6b3dab
          if (!this.locatorBarEnabled) return; // Paper - optimize ServerWaypointManager with locator bar disabled
          for (ServerPlayer player : this.players) {
              this.createConnection(player, waypoint);
+diff --git a/net/minecraft/world/RandomSequences.java b/net/minecraft/world/RandomSequences.java
+index a218431bd53512e1073a2df080d522026a541264..2e0562e839bb0dd25f9fec7171ea3ca9891f5903 100644
+--- a/net/minecraft/world/RandomSequences.java
++++ b/net/minecraft/world/RandomSequences.java
+@@ -30,7 +30,26 @@ public class RandomSequences extends SavedData {
+     private int salt;
+     private boolean includeWorldSeed = true;
+     private boolean includeSequenceId = true;
+-    private final Map<Identifier, RandomSequence> sequences = new Object2ObjectOpenHashMap<>();
++    // Leaf start - SparklyPaper - parallel world ticking
++    private final boolean parallel = org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.enabled;
++    private final Map<Identifier, RandomSequence> sequences = this.parallel ? new java.util.concurrent.ConcurrentHashMap<>() : new Object2ObjectOpenHashMap<>();
++    private volatile boolean saving;
++    private volatile boolean parallelDirty;
++
++    @Override
++    public boolean isDirty() {
++        return this.parallel ? this.parallelDirty : super.isDirty();
++    }
++
++    @Override
++    public void setDirty(final boolean dirty) {
++        if (!this.parallel) {
++            super.setDirty(dirty);
++        } else if (this.parallelDirty != dirty) {
++            this.parallelDirty = dirty;
++        }
++    }
++    // Leaf end - SparklyPaper - parallel world ticking
+ 
+     public RandomSequences() {
+     }
+@@ -43,10 +62,23 @@ public class RandomSequences extends SavedData {
+     }
+ 
+     public RandomSource get(final Identifier key, final long worldSeed) {
++        // Leaf start - SparklyPaper - parallel world ticking
++        if (this.parallel) {
++            RandomSequence sequence = this.sequences.get(key);
++            if (sequence == null) sequence = this.loadSequence(key, worldSeed);
++            return new LockedRandomSource(sequence.random());
++        }
++        // Leaf end - SparklyPaper - parallel world ticking
+         RandomSource random = this.sequences.computeIfAbsent(key, rl -> this.createSequence(rl, worldSeed)).random();
+         return new RandomSequences.DirtyMarkingRandomSource(random);
+     }
+ 
++    // Leaf start - SparklyPaper - parallel world ticking
++    private synchronized RandomSequence loadSequence(final Identifier key, final long worldSeed) {
++        return this.sequences.computeIfAbsent(key, rl -> this.createSequence(rl, worldSeed));
++    }
++    // Leaf end - SparklyPaper - parallel world ticking
++
+     private RandomSequence createSequence(final Identifier key, final long worldSeed) {
+         return this.createSequence(key, worldSeed, this.salt, this.includeWorldSeed, this.includeSequenceId);
+     }
+@@ -59,28 +91,43 @@ public class RandomSequences extends SavedData {
+     }
+ 
+     public void forAllSequences(final BiConsumer<Identifier, RandomSequence> consumer) {
++        // Leaf start - SparklyPaper - parallel world ticking
++        if (this.parallel) {
++            Map<Identifier, RandomSequence> snapshot;
++            synchronized (this) {
++                snapshot = new Object2ObjectOpenHashMap<>(this.sequences);
++            }
++            snapshot.forEach(consumer);
++            return;
++        }
++        // Leaf end - SparklyPaper - parallel world ticking
+         this.sequences.forEach(consumer);
+     }
+ 
+-    public void setSeedDefaults(final int salt, final boolean includeWorldSeed, final boolean includeSequenceId) {
++    public synchronized void setSeedDefaults(final int salt, final boolean includeWorldSeed, final boolean includeSequenceId) { // Leaf - SparklyPaper - parallel world ticking
+         this.salt = salt;
+         this.includeWorldSeed = includeWorldSeed;
+         this.includeSequenceId = includeSequenceId;
++        if (this.parallel) this.setDirty(); // Leaf - SparklyPaper - parallel world ticking
+     }
+ 
+-    public int clear() {
++    // Leaf start - SparklyPaper - parallel world ticking
++    public synchronized int clear() {
+         int count = this.sequences.size();
+         this.sequences.clear();
++        if (this.parallel) this.setDirty();
+         return count;
+     }
+ 
+-    public void reset(final Identifier id, final long worldSeed) {
+-        this.sequences.put(id, this.createSequence(id, worldSeed));
++    public synchronized void reset(final Identifier id, final long worldSeed) {
++        this.reset(id, worldSeed, this.salt, this.includeWorldSeed, this.includeSequenceId);
+     }
+ 
+-    public void reset(final Identifier id, final long worldSeed, final int salt, final boolean includeWorldSeed, final boolean includeSequenceId) {
++    public synchronized void reset(final Identifier id, final long worldSeed, final int salt, final boolean includeWorldSeed, final boolean includeSequenceId) {
+         this.sequences.put(id, this.createSequence(id, worldSeed, salt, includeWorldSeed, includeSequenceId));
++        if (this.parallel) this.setDirty();
+     }
++    // Leaf end - SparklyPaper - parallel world ticking
+ 
+     private int salt() {
+         return this.salt;
+@@ -94,8 +141,145 @@ public class RandomSequences extends SavedData {
+         return this.includeSequenceId;
+     }
+ 
++    // Leaf start - SparklyPaper - parallel world ticking
++    // withSaveLock prevents draws from overlapping encoding or the subsequent dirty flag reset.
++    public void withSaveLock(final Runnable save) {
++        if (!this.parallel) {
++            save.run();
++            return;
++        }
++        synchronized (this) {
++            if (this.saving) throw new IllegalStateException("Recursive random sequence save");
++            this.saving = true;
++            try {
++                // Drain draws that passed the saving check without holding multiple source monitors.
++                for (RandomSequence sequence : this.sequences.values()) {
++                    synchronized (sequence.random()) {}
++                }
++                save.run();
++            } finally {
++                this.saving = false;
++            }
++        }
++    }
++
++    private synchronized void awaitSave() {
++        // With the owner monitor held, only a reentrant draw from the encoder can still see saving.
++        if (this.saving) throw new IllegalStateException("Cannot draw during random sequence encoding");
++    }
++
++    private final class LockedRandomSource extends DirtyMarkingRandomSource {
++        private LockedRandomSource(final RandomSource random) {
++            super(random);
++        }
++
++        @Override
++        public RandomSource fork() {
++            while (true) {
++                synchronized (this.random) {
++                    if (!saving) return super.fork();
++                }
++                awaitSave();
++            }
++        }
++
++        @Override
++        public PositionalRandomFactory forkPositional() {
++            while (true) {
++                synchronized (this.random) {
++                    if (!saving) return super.forkPositional();
++                }
++                awaitSave();
++            }
++        }
++
++        @Override
++        public void setSeed(final long seed) {
++            while (true) {
++                synchronized (this.random) {
++                    if (!saving) {
++                        super.setSeed(seed);
++                        return;
++                    }
++                }
++                awaitSave();
++            }
++        }
++
++        @Override
++        public int nextInt() {
++            while (true) {
++                synchronized (this.random) {
++                    if (!saving) return super.nextInt();
++                }
++                awaitSave();
++            }
++        }
++
++        @Override
++        public int nextInt(final int bound) {
++            while (true) {
++                synchronized (this.random) {
++                    if (!saving) return super.nextInt(bound);
++                }
++                awaitSave();
++            }
++        }
++
++        @Override
++        public long nextLong() {
++            while (true) {
++                synchronized (this.random) {
++                    if (!saving) return super.nextLong();
++                }
++                awaitSave();
++            }
++        }
++
++        @Override
++        public boolean nextBoolean() {
++            while (true) {
++                synchronized (this.random) {
++                    if (!saving) return super.nextBoolean();
++                }
++                awaitSave();
++            }
++        }
++
++        @Override
++        public float nextFloat() {
++            while (true) {
++                synchronized (this.random) {
++                    if (!saving) return super.nextFloat();
++                }
++                awaitSave();
++            }
++        }
++
++        @Override
++        public double nextDouble() {
++            while (true) {
++                synchronized (this.random) {
++                    if (!saving) return super.nextDouble();
++                }
++                awaitSave();
++            }
++        }
++
++        @Override
++        public double nextGaussian() {
++            while (true) {
++                synchronized (this.random) {
++                    if (!saving) return super.nextGaussian();
++                }
++                awaitSave();
++            }
++        }
++    }
++    // Leaf end - SparklyPaper - parallel world ticking
++
+     private class DirtyMarkingRandomSource implements RandomSource {
+-        private final RandomSource random;
++        protected final RandomSource random; // Leaf - SparklyPaper - parallel world ticking
+ 
+         private DirtyMarkingRandomSource(final RandomSource random) {
+             this.random = random;
 diff --git a/net/minecraft/world/entity/Entity.java b/net/minecraft/world/entity/Entity.java
 index 860caa682df240cb61dd8fce05310105b8d5d7b2..c2a4f9f93c8c9ea31807d08995f2ce7e1f034548 100644
 --- a/net/minecraft/world/entity/Entity.java
@@ -1733,3 +2005,23 @@ index 6b3ce2ded53a7ea46cf7f0cb49043a022f6d9ee7..56f95221b6efbe0d65ec5dc68bb8b666
          MapId id = new MapId(++this.lastMapId);
          this.setDirty();
          return id;
+diff --git a/net/minecraft/world/level/storage/SavedDataStorage.java b/net/minecraft/world/level/storage/SavedDataStorage.java
+index d2a379b55467af19d9c7915e6964f97ca7ea264f..1f48c0e12a0466adbaee269d53355a0fa91256e4 100644
+--- a/net/minecraft/world/level/storage/SavedDataStorage.java
++++ b/net/minecraft/world/level/storage/SavedDataStorage.java
+@@ -189,6 +189,15 @@ public class SavedDataStorage implements AutoCloseable {
+         Map<SavedDataType<?>, CompoundTag> tagsToSave = new Object2ObjectArrayMap<>();
+         RegistryOps<Tag> ops = this.registries.createSerializationContext(NbtOps.INSTANCE);
+         this.cache.forEach((type, optional) -> optional.filter(SavedData::isDirty).ifPresent(data -> {
++            // Leaf start - SparklyPaper - parallel world ticking
++            if (data instanceof net.minecraft.world.RandomSequences sequences) {
++                sequences.withSaveLock(() -> {
++                    tagsToSave.put(type, this.encodeUnchecked(type, data, ops));
++                    data.setDirty(false);
++                });
++                return;
++            }
++            // Leaf end - SparklyPaper - parallel world ticking
+             tagsToSave.put(type, this.encodeUnchecked(type, data, ops));
+             data.setDirty(false);
+         }));
