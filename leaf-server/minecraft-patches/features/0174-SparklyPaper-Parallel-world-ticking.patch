@@ -905,7 +905,7 @@ index b9748a392c9f76e61a1b673085b4dd74c007c70d..6774051521794990278d5ef5cf6b3dab
          for (ServerPlayer player : this.players) {
              this.createConnection(player, waypoint);
 diff --git a/net/minecraft/world/RandomSequences.java b/net/minecraft/world/RandomSequences.java
-index a218431bd53512e1073a2df080d522026a541264..2e0562e839bb0dd25f9fec7171ea3ca9891f5903 100644
+index a218431bd53512e1073a2df080d522026a541264..bde639ba20b7713d465bfdaefc635238bb9934a8 100644
 --- a/net/minecraft/world/RandomSequences.java
 +++ b/net/minecraft/world/RandomSequences.java
 @@ -30,7 +30,26 @@ public class RandomSequences extends SavedData {
@@ -1009,7 +1009,7 @@ index a218431bd53512e1073a2df080d522026a541264..2e0562e839bb0dd25f9fec7171ea3ca9
  
      private int salt() {
          return this.salt;
-@@ -94,8 +141,145 @@ public class RandomSequences extends SavedData {
+@@ -94,8 +141,104 @@ public class RandomSequences extends SavedData {
          return this.includeSequenceId;
      }
  
@@ -1045,33 +1045,12 @@ index a218431bd53512e1073a2df080d522026a541264..2e0562e839bb0dd25f9fec7171ea3ca9
 +            super(random);
 +        }
 +
-+        @Override
-+        public RandomSource fork() {
-+            while (true) {
-+                synchronized (this.random) {
-+                    if (!saving) return super.fork();
-+                }
-+                awaitSave();
-+            }
-+        }
-+
-+        @Override
-+        public PositionalRandomFactory forkPositional() {
-+            while (true) {
-+                synchronized (this.random) {
-+                    if (!saving) return super.forkPositional();
-+                }
-+                awaitSave();
-+            }
-+        }
-+
-+        @Override
-+        public void setSeed(final long seed) {
++        private <T> T draw(final java.util.function.Function<RandomSource, T> action) {
 +            while (true) {
 +                synchronized (this.random) {
 +                    if (!saving) {
-+                        super.setSeed(seed);
-+                        return;
++                        RandomSequences.this.setDirty();
++                        return action.apply(this.random);
 +                    }
 +                }
 +                awaitSave();
@@ -1079,73 +1058,53 @@ index a218431bd53512e1073a2df080d522026a541264..2e0562e839bb0dd25f9fec7171ea3ca9
 +        }
 +
 +        @Override
++        public RandomSource fork() {
++            return this.draw(RandomSource::fork);
++        }
++
++        @Override
++        public PositionalRandomFactory forkPositional() {
++            return this.draw(RandomSource::forkPositional);
++        }
++
++        @Override
++        public void setSeed(final long seed) {
++            this.draw(r -> { r.setSeed(seed); return null; });
++        }
++
++        @Override
 +        public int nextInt() {
-+            while (true) {
-+                synchronized (this.random) {
-+                    if (!saving) return super.nextInt();
-+                }
-+                awaitSave();
-+            }
++            return this.draw(RandomSource::nextInt);
 +        }
 +
 +        @Override
 +        public int nextInt(final int bound) {
-+            while (true) {
-+                synchronized (this.random) {
-+                    if (!saving) return super.nextInt(bound);
-+                }
-+                awaitSave();
-+            }
++            return this.draw(r -> r.nextInt(bound));
 +        }
 +
 +        @Override
 +        public long nextLong() {
-+            while (true) {
-+                synchronized (this.random) {
-+                    if (!saving) return super.nextLong();
-+                }
-+                awaitSave();
-+            }
++            return this.draw(RandomSource::nextLong);
 +        }
 +
 +        @Override
 +        public boolean nextBoolean() {
-+            while (true) {
-+                synchronized (this.random) {
-+                    if (!saving) return super.nextBoolean();
-+                }
-+                awaitSave();
-+            }
++            return this.draw(RandomSource::nextBoolean);
 +        }
 +
 +        @Override
 +        public float nextFloat() {
-+            while (true) {
-+                synchronized (this.random) {
-+                    if (!saving) return super.nextFloat();
-+                }
-+                awaitSave();
-+            }
++            return this.draw(RandomSource::nextFloat);
 +        }
 +
 +        @Override
 +        public double nextDouble() {
-+            while (true) {
-+                synchronized (this.random) {
-+                    if (!saving) return super.nextDouble();
-+                }
-+                awaitSave();
-+            }
++            return this.draw(RandomSource::nextDouble);
 +        }
 +
 +        @Override
 +        public double nextGaussian() {
-+            while (true) {
-+                synchronized (this.random) {
-+                    if (!saving) return super.nextGaussian();
-+                }
-+                awaitSave();
-+            }
++            return this.draw(RandomSource::nextGaussian);
 +        }
 +    }
 +    // Leaf end - SparklyPaper - parallel world ticking
